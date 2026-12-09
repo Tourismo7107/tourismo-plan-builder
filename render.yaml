@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: tourismo-plan-builder
+    runtime: docker
+    plan: 0.5c-512mb         # smallest paid instance ($7/month on render.com/pricing, Dec 9 2026), never sleeps
+    region: singapore
+    healthCheckPath: /health
+    envVars:
+      - key: TRIPCREATOR_API_KEY
+        sync: false          # paste in Render dashboard only
+      - key: PLAN_BUILDER_TOKEN
+        generateValue: true
+      - key: BUILDER_NAME
+        value: render
+      - key: MAX_CONCURRENT_BUILDS
+        value: "4"
