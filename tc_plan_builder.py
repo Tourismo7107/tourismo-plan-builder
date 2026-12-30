@@ -14,6 +14,10 @@ Spec (JSON):
 Safety: creates a plan at most once per job_key, never edits or deletes items,
 skips items already present (same start/end), verifies every add by read-back
 and stops at the first unverified item. Never prints the API key.
+Proposal mode (Yiftach, Dec 29 2026): every create is forced to
+bookingType Proposal + pilot true, copy requests are refused, and the plan is
+verified as a proposal (public API) before items are added and again at the end;
+if verification fails the result is ok false with do_not_share true.
 """
 import json, os, sys, threading, time, socket, re, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -53,6 +57,64 @@ def call(m, p, body=None, timeout=90):
         return -1, f"{type(e).__name__}: {e}"
 
 
+def _proposal_error(plan_id):
+    """Self-contained check: this builder also runs on Render and on the laptop."""
+    detail = "unknown"
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(
+                "https://trips.tourismo-filipino.com/itinerary/api/plan/" + str(plan_id),
+                headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as x:
+                text = x.read().decode("utf-8", "replace")
+            i = text.find("{")
+            d = json.loads(text[i:]) if i >= 0 else {}
+            bt = str(d.get("bookingType") or "").lower()
+            pilot = (d.get("flags") or {}).get("pilot")
+            if d.get("id") == plan_id and bt == "proposal" and pilot is True:
+                if os.path.isfile("/workspace/tools/tc_proposal_guard.py"):
+                    try:
+                        if "/workspace/tools" not in sys.path:
+                            sys.path.insert(0, "/workspace/tools")
+                        from tc_proposal_guard import register
+                        register([{"id": plan_id, "ref": d.get("referenceCode")}])
+                    except Exception:
+                        pass
+                return None
+            detail = f"bookingType={bt or 'unknown'}, pilot={pilot}"
+        except Exception as e:
+            detail = f"could not verify public plan ({type(e).__name__})"
+        if attempt < 2:
+            time.sleep(2)
+    return ("ERROR: TRIPCREATOR PLAN IS NOT A VERIFIED PROPOSAL — DO NOT SHARE THIS PLAN. "
+            f"id={plan_id}; {detail}")
+
+
+COPY_KEYS = {"copy", "copy_from", "copyfrom", "copy_of", "copyof", "source_plan_id", "sourceplanid",
+             "source_id", "clone", "clone_from", "duplicate", "duplicate_from", "from_plan_id"}
+
+
+def _copy_request_reason(spec):
+    """TripCreator's copy endpoint creates booking-mode copies. This builder never copies."""
+    if not isinstance(spec, dict):
+        return None
+    for k, v in spec.items():
+        kl = str(k).lower()
+        if kl in COPY_KEYS and v not in (None, False, "", [], {}):
+            return f"field '{k}'"
+        if kl in ("action", "mode", "operation") and str(v).lower().startswith(("copy", "copied")):
+            return f"{k}={v}"
+        if kl in ("action", "mode", "operation") and str(v).lower().startswith("clone"):
+            return f"{k}={v}"
+    c = spec.get("create")
+    if isinstance(c, dict):
+        for k, v in c.items():
+            kl = str(k).lower()
+            if (kl in COPY_KEYS or "copy" in kl or "clone" in kl) and v not in (None, False, "", [], {}):
+                return f"create.{k}"
+    return None
+
+
 def _sig(x):
     return (x["startTime"][:16], (x.get("departureTime") or "")[:16])
 
@@ -66,6 +128,15 @@ def _safe_name(k):
 def build(spec, state_dir, log=None):
     log = log or (lambda o: None)
     key = _safe_name(spec.get("job_key"))
+    why = _copy_request_reason(spec)
+    if why:
+        return {"ok": False, "builder": WHERE, "job_key": key, "refused": True, "do_not_share": True,
+                "stopped": "REFUSED: copy request (" + why + "). This builder never copies plans, because "
+                            "TripCreator copies come out in booking mode. Make a revision as a fresh plan "
+                            "(new job_key, its own create body and items)."}
+    if "create" in spec and spec["create"] is not None and not isinstance(spec["create"], dict):
+        return {"ok": False, "builder": WHERE, "job_key": key, "refused": True,
+                "stopped": "REFUSED: 'create' must be an object"}
     os.makedirs(state_dir, exist_ok=True)
     sf = os.path.join(state_dir, key + ".plan.json")
     res = {"ok": False, "builder": WHERE, "job_key": key, "added": 0, "skipped": 0,
@@ -80,7 +151,9 @@ def build(spec, state_dir, log=None):
         s, d = call("GET", "/v1/Itineraries/00000000-0000-0000-0000-000000000000", timeout=20)
         if s == -1:
             raise Unavailable(d)
-        s, d = call("POST", "/v1/Itineraries", spec["create"])
+        create_body = dict(spec["create"])
+        create_body.update(bookingType="Proposal", pilot=True)
+        s, d = call("POST", "/v1/Itineraries", create_body)
         log({"step": "create", "http": s})
         if s == -1:
             res["stopped"] = f"create: network error after sending ({d}); check TripCreator before retrying"
@@ -92,6 +165,10 @@ def build(spec, state_dir, log=None):
         json.dump(P, open(sf, "w"))
     res.update(plan_id=P["id"], version_id=P["version"], ref=P.get("ref"), link=LINK.format(P["id"]))
     I, V = P["id"], P["version"]
+    problem = _proposal_error(I)
+    if problem:
+        res.update(ok=False, stopped=problem, do_not_share=True)
+        return res
     for n, row in enumerate(spec.get("items") or []):
         d, t, pid, s, e, label = row[:6]
         extra = row[6] if len(row) > 6 else {}
@@ -115,6 +192,11 @@ def build(spec, state_dir, log=None):
             break
         res["added"] += 1; res["verified"] += 1
     res["ok"] = res["stopped"] is None and res["verified"] == res["items_total"]
+    problem = _proposal_error(I)
+    if problem:
+        res.update(ok=False, stopped=problem, do_not_share=True)
+    else:
+        res["bookingType"] = "proposal"
     return res
 
 
@@ -144,6 +226,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/health"):
             return self._send(200, {"ok": True, "service": "tourismo-plan-builder", "builder": WHERE,
+                                    "proposal_mode_enforced": True, "copy_refused": True,
                                     "in_flight": INFLIGHT["n"], "max": MAX,
                                     "key_configured": bool(os.environ.get("TRIPCREATOR_API_KEY")),
                                     "token_configured": bool(TOKEN)})
@@ -155,6 +238,11 @@ class H(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if "copy" in self.path.lower() or "clone" in self.path.lower():
+            if not self._auth(): return self._send(401, {"error": "unauthorized"})
+            return self._send(400, {"ok": False, "refused": True,
+                                    "error": "REFUSED: this builder never copies plans (copies come out in booking mode). "
+                                             "Create a fresh plan with POST /build."})
         if self.path != "/build": return self._send(404, {"error": "not found"})
         if not self._auth(): return self._send(401, {"error": "unauthorized"})
         try:
